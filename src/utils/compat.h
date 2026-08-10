@@ -23,8 +23,13 @@ typedef uint_least32_t char32_t;
 #endif
 
 // Tell the compiler that the marked a function takes printf- or scanf-style
-// arguments
-#if defined(__GNUC__)
+// arguments. On MinGW, GCC's default `printf`/`scanf` checkers validate against
+// MS printf semantics, which rejects standard conversions like %z; `gnu_printf`/
+// `gnu_scanf` check against the conversions this codebase actually uses.
+#if defined(__MINGW32__)
+#define ATTR_FORMAT_PRINTF(fmt_idx, args_idx) __attribute__((format(gnu_printf, fmt_idx, args_idx)))
+#define ATTR_FORMAT_SCANF(fmt_idx, args_idx) __attribute__((format(gnu_scanf, fmt_idx, args_idx)))
+#elif defined(__GNUC__)
 #define ATTR_FORMAT_PRINTF(fmt_idx, args_idx) __attribute__((format(printf, fmt_idx, args_idx)))
 #define ATTR_FORMAT_SCANF(fmt_idx, args_idx) __attribute__((format(scanf, fmt_idx, args_idx)))
 #else
