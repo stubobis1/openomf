@@ -312,18 +312,26 @@ void ap_mechlab_detach(void) {
 // --- Training ---
 
 void ap_do_train(scene *s, int stat) {
-    int level = APChecks.pilot_train[stat];
+    int level = ap_checks_progress(APChecks.pilot_train_checked[stat], AP_LOC_TRAIN_STAT_STRIDE);
     log_debug("AP - train stat %d: check level %d", stat, level + 1);
     Archipelago_SendCheck(ap_train_location_id(stat, level + 1));
-    // Do NOT increment APChecks here; on_item_received will increment it when
-    // the server echoes the item back, keeping the counter as single source of truth.
-    if(level + 2 <= APSeedSettings.pilot_stat_max)
-        scout_for_hint(s, ap_train_location_id(stat, level + 2));
+    // Bump APChecks synchronously, mirroring apclient's own optimistic local update
+    // of checked_locations on LocationChecks(): don't wait for a server echo, since
+    // one never arrives when the item at this location belongs to another game/player.
+    // Reconciled against the server's authoritative checked_locations on every connect.
+    APChecks.pilot_train_checked[stat][level] = true;
+    // Recompute rather than assuming level+1: if a later level was already checked
+    // out of order (co-op same-slot buy, server-side release), progress may now
+    // jump straight past it instead of hinting the level we just closed the gap on.
+    int next = ap_checks_progress(APChecks.pilot_train_checked[stat], AP_LOC_TRAIN_STAT_STRIDE);
+    if(next + 1 <= APSeedSettings.pilot_stat_max)
+        scout_for_hint(s, ap_train_location_id(stat, next + 1));
 }
 
 void ap_focus_train(scene *s, int stat) {
-    if(APChecks.pilot_train[stat] >= APSeedSettings.pilot_stat_max) return;
-    scout_for_hint(s, ap_train_location_id(stat, APChecks.pilot_train[stat] + 1));
+    int level = ap_checks_progress(APChecks.pilot_train_checked[stat], AP_LOC_TRAIN_STAT_STRIDE);
+    if(level >= APSeedSettings.pilot_stat_max) return;
+    scout_for_hint(s, ap_train_location_id(stat, level + 1));
 }
 
 // --- HAR upgrades ---
@@ -335,18 +343,20 @@ int32_t ap_buy_price(int32_t vanilla_price, int current_level) {
 }
 
 void ap_do_buy_har(scene *s, int har_id, int stat) {
-    int buy_level = APChecks.har_buy[har_id][stat];
+    int buy_level = ap_checks_progress(APChecks.har_buy_checked[har_id][stat], AP_LOC_BUY_STAT_STRIDE);
     log_debug("AP - buy HAR %d stat %d: level %d", har_id, stat, buy_level + 1);
     Archipelago_SendCheck(ap_har_buy_location_id(har_id, stat, buy_level + 1));
-    // Do NOT increment APChecks here; on_item_received will increment it when
-    // the server echoes the item back, keeping the counter as single source of truth.
-    if(buy_level + 2 <= APSeedSettings.har_stat_max)
-        scout_for_hint(s, ap_har_buy_location_id(har_id, stat, buy_level + 2));
+    // Bump APChecks synchronously — see the matching comment in ap_do_train.
+    APChecks.har_buy_checked[har_id][stat][buy_level] = true;
+    // Recompute — see the matching comment in ap_do_train.
+    int next = ap_checks_progress(APChecks.har_buy_checked[har_id][stat], AP_LOC_BUY_STAT_STRIDE);
+    if(next + 1 <= APSeedSettings.har_stat_max)
+        scout_for_hint(s, ap_har_buy_location_id(har_id, stat, next + 1));
     mechlab_update(s);
 }
 
 void ap_focus_buy_har(scene *s, int har_id, int stat) {
-    int buy_level = APChecks.har_buy[har_id][stat];
+    int buy_level = ap_checks_progress(APChecks.har_buy_checked[har_id][stat], AP_LOC_BUY_STAT_STRIDE);
     if(buy_level >= APSeedSettings.har_stat_max) return;
     scout_for_hint(s, ap_har_buy_location_id(har_id, stat, buy_level + 1));
 }
@@ -367,7 +377,7 @@ static const int s_buy_hint_lang[AP_STAT_COUNT] = {554, 556, 558, 560, 562, 564}
 static const char *const s_buy_hint_arg[AP_STAT_COUNT] = {"arm", "leg", "arm", "leg", NULL, NULL};
 
 void ap_customize_buy(scene *s, sd_pilot *pilot, int stat) {
-    int buy_level = APChecks.har_buy[pilot->har_id][stat];
+    int buy_level = ap_checks_progress(APChecks.har_buy_checked[pilot->har_id][stat], AP_LOC_BUY_STAT_STRIDE);
     int32_t vanilla = har_upgrade_price[pilot->har_id]
                     * upgrade_level_multiplier[buy_level + 1]
                     * s_buy_multipliers[stat];
@@ -377,11 +387,15 @@ void ap_customize_buy(scene *s, sd_pilot *pilot, int stat) {
     log_debug("AP - money SPENT (buy HAR %d stat %d level %d): price=%d %d -> %d",
               pilot->har_id, stat, buy_level + 1, price, before, pilot->money);
     ap_do_buy_har(s, pilot->har_id, stat);
-    ap_update_buy_har_labels(pilot, stat, buy_level + 1);
+    // Re-read rather than reusing buy_level: ap_do_buy_har may have skipped past
+    // further levels already checked elsewhere, and the label must show that
+    // immediately, not just after the player moves focus away and back.
+    int next = ap_checks_progress(APChecks.har_buy_checked[pilot->har_id][stat], AP_LOC_BUY_STAT_STRIDE);
+    ap_update_buy_har_labels(pilot, stat, next);
 }
 
 void ap_customize_check_price(component *c, sd_pilot *pilot, int stat) {
-    int buy_level = APChecks.har_buy[pilot->har_id][stat];
+    int buy_level = ap_checks_progress(APChecks.har_buy_checked[pilot->har_id][stat], AP_LOC_BUY_STAT_STRIDE);
     int32_t vanilla = har_upgrade_price[pilot->har_id]
                     * upgrade_level_multiplier[buy_level + 1]
                     * s_buy_multipliers[stat];
@@ -390,7 +404,7 @@ void ap_customize_check_price(component *c, sd_pilot *pilot, int stat) {
 }
 
 void ap_customize_focus(scene *s, sd_pilot *pilot, int stat) {
-    int next = (int)APChecks.har_buy[pilot->har_id][stat];
+    int next = ap_checks_progress(APChecks.har_buy_checked[pilot->har_id][stat], AP_LOC_BUY_STAT_STRIDE);
     ap_update_buy_har_labels(pilot, stat, next);
     char hint[100];
     const char *fmt = lang_get(s_buy_hint_lang[stat]);
@@ -410,21 +424,23 @@ static const int s_train_lang_ids[AP_PILOT_STAT_COUNT] = {512, 513, 514};
 void ap_training_buy(scene *s, int stat) {
     game_player *p1 = game_state_get_player(s->gs, 0);
     sd_pilot *pilot = game_player_get_pilot(p1);
-    int level = APChecks.pilot_train[stat];
+    int level = ap_checks_progress(APChecks.pilot_train_checked[stat], AP_LOC_TRAIN_STAT_STRIDE);
     int32_t price = ap_train_price(level);
     int32_t before = pilot->money;
     pilot->money -= price;
     log_debug("AP - money SPENT (train stat %d level %d): price=%d %d -> %d",
               stat, level + 1, price, before, pilot->money);
     ap_do_train(s, stat);
-    ap_update_train_labels(s_train_lang_ids[stat], level + 1);
+    // Re-read rather than reusing level — see the matching comment in ap_customize_buy.
+    int next = ap_checks_progress(APChecks.pilot_train_checked[stat], AP_LOC_TRAIN_STAT_STRIDE);
+    ap_update_train_labels(s_train_lang_ids[stat], next);
     mechlab_update(s);
 }
 
 void ap_training_check_price(component *c, scene *s, int stat) {
     game_player *p1 = game_state_get_player(s->gs, 0);
     sd_pilot *pilot = game_player_get_pilot(p1);
-    int level = APChecks.pilot_train[stat];
+    int level = ap_checks_progress(APChecks.pilot_train_checked[stat], AP_LOC_TRAIN_STAT_STRIDE);
     if(level >= APSeedSettings.pilot_stat_max) {
         component_disable(c, 1);
         return;
@@ -433,7 +449,7 @@ void ap_training_check_price(component *c, scene *s, int stat) {
 }
 
 void ap_training_focus(scene *s, int stat) {
-    ap_update_train_labels(s_train_lang_ids[stat], APChecks.pilot_train[stat]);
+    ap_update_train_labels(s_train_lang_ids[stat], ap_checks_progress(APChecks.pilot_train_checked[stat], AP_LOC_TRAIN_STAT_STRIDE));
     ap_focus_train(s, stat);
 }
 

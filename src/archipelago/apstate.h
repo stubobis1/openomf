@@ -2,6 +2,11 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+// For AP_LOC_BUY_STAT_STRIDE / AP_LOC_TRAIN_STAT_STRIDE, which size the checked-level
+// arrays below — the ceiling on upgrade levels is a location-ID-space concern, so it
+// lives in apitems.h alongside the location ID formulas it must stay in sync with.
+#include "apitems.h"
+
 // HAR stat indices — must match AP world stat order
 #define AP_STAT_ARM_POWER    0
 #define AP_STAT_LEG_POWER    1
@@ -60,13 +65,33 @@ typedef struct {
     int32_t pending_money;
 } ap_stats_t;
 
-// Per-stat buy/train check counters — rebuilt from location history on each items_received.
-// Tracks how many checks have been *sent* for each stat, which determines the next
-// location ID and cost. Separate from APItems which tracks what was *received*.
+// Per-stat buy/train checked-level flags — checked[level-1] set once that specific
+// location has been checked. Decoded from the server's checked_locations (synced
+// on connect, updated via RoomUpdate), not from received items: the item at one
+// of our own locations may belong to another game/player, in which case we never
+// receive it back.
+//
+// A per-level flag array, not a single counter, because a location can be checked
+// out of order — another client on the same slot, or a server-side release —
+// leaving a gap below the highest level seen. "How many levels are bought" for
+// pricing/gating purposes is the count of *contiguously* checked levels starting
+// at level 1 (see ap_checks_progress), so the shop still offers the actual gap
+// before skipping ahead, while instantly recognizing a level already checked out
+// of order once reached. Sized to the location ID strides (PilotStatMax's range
+// tops out at 50, past what a fixed-width bitmask could hold).
 typedef struct {
-    uint8_t pilot_train[AP_PILOT_STAT_COUNT];
-    uint8_t har_buy[11][AP_STAT_COUNT];
+    bool pilot_train_checked[AP_PILOT_STAT_COUNT][AP_LOC_TRAIN_STAT_STRIDE];
+    bool har_buy_checked[11][AP_STAT_COUNT][AP_LOC_BUY_STAT_STRIDE];
 } ap_checks_t;
+
+// Count of contiguously-checked levels starting at level 1 (checked[0]). This is
+// the "levels bought so far" value used for pricing and gating — see ap_checks_t.
+static inline int ap_checks_progress(const bool *checked, int stride) {
+    int n = 0;
+    while (n < stride && checked[n])
+        n++;
+    return n;
+}
 
 // Runtime tournament state — set in mechlab when a tournament is selected.
 typedef struct {

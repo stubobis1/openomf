@@ -150,6 +150,42 @@ static void apply_item_consumable(int64_t id) {
 
 // ----- Handlers -----
 
+// Mark a buy/train location as checked by decoding its level directly from the
+// location ID, independent of what item (if any) came back to us from it. This is
+// what makes shop state correct in multiworld: the item at our own buy/train
+// location may belong to another game/player, in which case ReceivedItems never
+// fires for it — but the server's checked_locations always does, since that
+// reflects locations *we* checked, not items *we* received. Setting the flag is
+// naturally idempotent and order-independent — see ap_checks_t for why this is a
+// per-level flag array and not a single "highest level" counter.
+static void apply_location_checked(int64_t loc) {
+    if (loc >= AP_LOC_TRAIN_BASE &&
+            loc < AP_LOC_TRAIN_BASE + (int64_t)AP_PILOT_STAT_COUNT * AP_LOC_TRAIN_STAT_STRIDE) {
+        int64_t off  = loc - AP_LOC_TRAIN_BASE;
+        int     stat = (int)(off / AP_LOC_TRAIN_STAT_STRIDE);
+        int     idx  = (int)(off % AP_LOC_TRAIN_STAT_STRIDE);
+        if (stat < AP_PILOT_STAT_COUNT)
+            APChecks.pilot_train_checked[stat][idx] = true;
+    } else if (loc >= AP_LOC_BUY_BASE &&
+               loc < AP_LOC_BUY_BASE + (int64_t)11 * AP_LOC_BUY_HAR_STRIDE) {
+        int64_t off  = loc - AP_LOC_BUY_BASE;
+        int     har  = (int)(off / AP_LOC_BUY_HAR_STRIDE);
+        int     rem  = (int)(off % AP_LOC_BUY_HAR_STRIDE);
+        int     stat = rem / AP_LOC_BUY_STAT_STRIDE;
+        int     idx  = rem % AP_LOC_BUY_STAT_STRIDE;
+        if (har < 11 && stat < AP_STAT_COUNT)
+            APChecks.har_buy_checked[har][stat][idx] = true;
+    }
+}
+
+// Fires with the full checked_locations set on every Connected (covers locations
+// found while we were disconnected, or auto-released by the server) and with the
+// incremental delta on every RoomUpdate (covers another client on the same slot
+// checking a location while we're connected).
+static void on_location_checked(const std::list<int64_t>& locations) {
+    for (int64_t loc : locations) apply_location_checked(loc);
+}
+
 static void on_items_received(const std::list<APClient::NetworkItem>& items) {
     if (items.empty()) return;
 
@@ -159,8 +195,7 @@ static void on_items_received(const std::list<APClient::NetworkItem>& items) {
     bool full_replay = (items.front().index == 0);
     if (full_replay) {
         log_debug("AP - items_received: full replay (%zu items)", items.size());
-        memset(&APItems,  0, sizeof(APItems));
-        memset(&APChecks, 0, sizeof(APChecks));
+        memset(&APItems, 0, sizeof(APItems));
         // Re-apply starting HAR in case it is precollected and absent from the replay.
         if (APSeedSettings.starting_har >= 0 && APSeedSettings.starting_har <= 10) {
             APItems.har_unlocked |= (uint16_t)(1u << APSeedSettings.starting_har);
@@ -172,24 +207,6 @@ static void on_items_received(const std::list<APClient::NetworkItem>& items) {
 
     for (auto& net_item : items) {
         apply_item_idempotent(net_item.item);
-
-        // Rebuild check counters from the location each item came from.
-        // This tells us how many times each buy/train location has been checked,
-        // independently of what item was received there.
-        int64_t loc = net_item.location;
-        if (loc >= AP_LOC_TRAIN_BASE &&
-                loc < AP_LOC_TRAIN_BASE + (int64_t)AP_PILOT_STAT_COUNT * AP_LOC_TRAIN_STAT_STRIDE) {
-            int stat = (int)((loc - AP_LOC_TRAIN_BASE) / AP_LOC_TRAIN_STAT_STRIDE);
-            if (stat < AP_PILOT_STAT_COUNT && APChecks.pilot_train[stat] < 255)
-                APChecks.pilot_train[stat]++;
-        } else if (loc >= AP_LOC_BUY_BASE &&
-                   loc < AP_LOC_BUY_BASE + (int64_t)11 * AP_LOC_BUY_HAR_STRIDE) {
-            int64_t off = loc - AP_LOC_BUY_BASE;
-            int har  = (int)(off / AP_LOC_BUY_HAR_STRIDE);
-            int stat = (int)((off % AP_LOC_BUY_HAR_STRIDE) / AP_LOC_BUY_STAT_STRIDE);
-            if (har < 11 && stat < AP_STAT_COUNT && APChecks.har_buy[har][stat] < 255)
-                APChecks.har_buy[har][stat]++;
-        }
 
         // Consumables (money): only apply for indices beyond what we already processed.
         if ((uint32_t)net_item.index > APSave.last_applied_item_index) {
@@ -270,6 +287,7 @@ extern "C" void Archipelago_Connect(const char *uri, const char *slot, const cha
     log_info("AP - connecting: uri=%s slot=%s", uri, slot);
     g_status = APCONN_CONNECTING;
     ap_mode  = false;
+    memset(&APChecks, 0, sizeof(APChecks));
 
     std::string uuid     = ap_get_uuid("openomf");
     std::string slot_str = slot     ? slot     : "";
@@ -288,6 +306,7 @@ extern "C" void Archipelago_Connect(const char *uri, const char *slot, const cha
         osd_print_color(AP_OSD_CONN_COLOR, AP_OSD_CONN_SHADOW, "AP: connection refused");
     });
     ap->set_items_received_handler(on_items_received);
+    ap->set_location_checked_handler(on_location_checked);
     ap->set_location_info_handler([=](const std::list<APClient::NetworkItem>& items) {
         if (!g_buy_hint_cb) return;
         for (const auto& item : items) {
